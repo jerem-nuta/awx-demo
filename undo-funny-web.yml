@@ -1,0 +1,38 @@
+---
+# Undoes funny-web.yml: removes the page, Apache and the firewall opening.
+- name: Remove the funny web server
+  hosts: all
+  become: true
+
+  tasks:
+    - name: Delete the page
+      ansible.builtin.file:
+        path: /var/www/html/index.html
+        state: absent
+
+    - name: Remove Apache (this also stops it)
+      ansible.builtin.dnf:
+        name: httpd
+        state: absent
+
+    - name: See if the firewall runs
+      ansible.builtin.command: systemctl is-active firewalld
+      register: fw
+      changed_when: false
+      failed_when: false
+
+    - name: Close HTTP in the firewall
+      ansible.builtin.command: firewall-cmd {{ item }} --remove-service=http
+      loop: ["--permanent", "--quiet"]
+      when: fw.stdout == "active"
+      changed_when: false
+
+    - name: Check that nothing answers on port 80
+      ansible.builtin.wait_for:
+        port: 80
+        state: stopped
+        timeout: 15
+
+    - name: Say goodbye
+      ansible.builtin.debug:
+        msg: "The chicken has left the building."
