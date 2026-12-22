@@ -1,0 +1,101 @@
+---
+# AWX sample: a web server with a funny page, on Rocky Linux 9 or 10.
+- name: Web server with a funny page
+  hosts: all
+  become: true
+  vars:
+    who: a brave visitor
+
+  tasks:
+    - name: Install Apache
+      ansible.builtin.dnf:
+        name: httpd
+        state: present
+
+    - name: Write the page
+      ansible.builtin.copy:
+        dest: /var/www/html/index.html
+        mode: "0644"
+        content: |
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>It works. Nobody knows why.</title>
+          <style>
+            body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+                   background: #10243f; color: #f4f1e8; font: 18px/1.5 system-ui, sans-serif; }
+            main { width: min(640px, 88vw); text-align: center; padding: 32px 0; }
+            .server { font-size: 96px; display: inline-block; animation: wobble 1.6s ease-in-out infinite; }
+            h1 { font-size: clamp(32px, 6vw, 52px); line-height: 1.1; margin: 16px 0; }
+            table { margin: 28px auto; border-collapse: collapse; text-align: left; }
+            td { padding: 8px 16px; border-bottom: 1px solid #34507a; }
+            td:last-child { color: #ffc857; }
+            button { font: inherit; font-weight: 700; padding: 12px 24px; border: 0; border-radius: 8px;
+                     background: #ffc857; color: #10243f; cursor: pointer; }
+            #say { min-height: 56px; margin-top: 20px; }
+            @keyframes wobble { 0%, 100% { transform: rotate(-7deg); } 50% { transform: rotate(7deg); } }
+            @media (prefers-reduced-motion: reduce) { .server { animation: none; } }
+          </style>
+          </head>
+          <body>
+          <main>
+            <div class="server">🐔</div>
+            <h1>It works. Nobody knows why.</h1>
+            <p>Welcome, {{ who | e }}. This server was built by a robot while a human drank coffee.</p>
+            <table>
+              <tr><td>Server</td><td>{{ ansible_facts['hostname'] | e }}</td></tr>
+              <tr><td>System</td><td>{{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}</td></tr>
+              <tr><td>Memory</td><td>{{ ansible_facts['memtotal_mb'] }} MB, mostly forgotten</td></tr>
+              <tr><td>Clicks needed</td><td>1</td></tr>
+              <tr><td>Chicken</td><td>Certified for production</td></tr>
+            </table>
+            <button type="button" id="ask">Ask the chicken for support</button>
+            <p id="say" aria-live="polite"></p>
+          </main>
+          <script>
+            const answers = [
+              "It is DNS. It is always DNS.",
+              "Have you tried turning the human off and on again?",
+              "Works on my farm.",
+              "Your ticket was closed because it was Friday.",
+              "The backup is fine. The restore is a different department.",
+              "I changed nothing. Bock."
+            ];
+            let n = 0;
+            document.getElementById("ask").onclick = () => {
+              document.getElementById("say").textContent = answers[n++ % answers.length];
+            };
+          </script>
+          </body>
+          </html>
+
+    - name: Start Apache, now and at each boot
+      ansible.builtin.service:
+        name: httpd
+        state: started
+        enabled: true
+
+    - name: See if the firewall runs
+      ansible.builtin.command: systemctl is-active firewalld
+      register: fw
+      changed_when: false
+      failed_when: false
+
+    - name: Open HTTP in the firewall
+      ansible.builtin.command: firewall-cmd {{ item }} --add-service=http
+      loop: ["--permanent", "--quiet"]
+      when: fw.stdout == "active"
+      changed_when: false
+
+    - name: Check that the page answers
+      ansible.builtin.uri:
+        url: http://localhost/
+        return_content: true
+      register: page
+      failed_when: "'Nobody knows why' not in page.content"
+
+    - name: Show the address
+      ansible.builtin.debug:
+        msg: "Open http://{{ ansible_facts['default_ipv4']['address'] }}/"
