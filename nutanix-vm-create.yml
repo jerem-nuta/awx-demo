@@ -1,0 +1,161 @@
+---
+# Creates a Linux VM on Nutanix through Prism Central, with the nutanix.ncp collection (v4 API).
+# Needs the image nutanix-ee (build-nutanix-ee.sh) and a "Nutanix Prism Central" credential,
+# which gives NUTANIX_HOST, NUTANIX_USERNAME, NUTANIX_PASSWORD and VALIDATE_CERTS.
+- name: Create a Linux VM through Prism Central
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    # Asked by the survey: vm_name, vm_password, vm_cluster, vm_image, vm_subnet
+    vm_vcpu: 2
+    vm_memory_gb: 2
+    vm_disk_gb: 20
+    vm_ip: ""            # empty: DHCP or Nutanix IPAM gives one
+    cloud_config:
+      hostname: "{{ vm_name }}"
+      manage_etc_hosts: true
+      ssh_pwauth: true
+      users:
+        - name: sysadmin
+          groups: [wheel]
+          shell: /bin/bash
+          lock_passwd: false
+          sudo: "ALL=(ALL) NOPASSWD:ALL"
+      chpasswd:
+        expire: false
+        users:
+          - name: sysadmin
+            password: "{{ vm_password }}"
+            type: text
+
+  tasks:
+    - name: Check the answers
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - vm_name is match('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+          - vm_password | length >= 12
+          - vm_disk_gb | int >= 10
+          - vm_ip == '' or vm_ip is match('^[0-9]{1,3}([.][0-9]{1,3}){3}$')
+        fail_msg: >-
+          Name: small letters, digits and dashes. Password: 12 characters or more.
+          Disk: 10 GB or more. Address: empty, or like 192.0.2.50 with no mask.
+
+    - name: Look for a VM that already has this name
+      nutanix.ncp.ntnx_vms_info_v2:
+        filter: "name eq '{{ vm_name }}'"
+      register: same_name
+
+    - name: Stop if the name is taken
+      ansible.builtin.assert:
+        quiet: true
+        that: (same_name.response or []) | length == 0
+        fail_msg: "A VM named {{ vm_name }} already exists. Nothing was changed."
+
+    - name: Find the cluster
+      nutanix.ncp.ntnx_clusters_info_v2:
+        filter: "name eq '{{ vm_cluster }}'"
+      register: clusters
+
+    - name: Find the disk image
+      nutanix.ncp.ntnx_images_info_v2:
+        filter: "name eq '{{ vm_image }}'"
+      register: images
+
+    - name: Find the subnet
+      nutanix.ncp.ntnx_subnets_info_v2:
+        filter: "name eq '{{ vm_subnet }}'"
+      register: subnets
+
+    - name: Keep the subnet of this cluster
+      ansible.builtin.set_fact:
+        subnet_here: >-
+          {{ (subnets.response or []) | selectattr('cluster_reference', 'equalto',
+             ((clusters.response or []) | first | default({})).ext_id | default('none')) | list }}
+
+    - name: Stop if something was not found, or found twice
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - (clusters.response or []) | length == 1
+          - (images.response or []) | length == 1
+          - subnet_here | length == 1
+        fail_msg: >-
+          Found {{ (clusters.response or []) | length }} cluster named {{ vm_cluster }},
+          {{ (images.response or []) | length }} image named {{ vm_image }},
+          {{ subnet_here | length }} subnet named {{ vm_subnet }} on that cluster.
+          One of each is needed. Nothing was changed.
+
+    - name: Create the VM
+      nutanix.ncp.ntnx_vms_v2:
+        name: "{{ vm_name }}"
+        description: Created by AWX
+        cluster:
+          ext_id: "{{ clusters.response[0].ext_id }}"
+        num_sockets: "{{ vm_vcpu | int }}"
+        num_cores_per_socket: 1
+        memory_size_bytes: "{{ vm_memory_gb | int * 1024 ** 3 }}"
+        disks:
+          - backing_info:
+              vm_disk:
+                disk_size_bytes: "{{ vm_disk_gb | int * 1024 ** 3 }}"
+                data_source:
+                  reference:
+                    image_reference:
+                      image_ext_id: "{{ images.response[0].ext_id }}"
+            disk_address:
+              bus_type: SCSI
+              index: 0
+        nics:
+          - network_info:
+              subnet:
+                ext_id: "{{ subnet_here[0].ext_id }}"
+              ipv4_config: "{{ {'should_assign_ip': true, 'ip_address': {'value': vm_ip}} if vm_ip else omit }}"
+        guest_customization:
+          config:
+            cloudinit:
+              datasource_type: CONFIG_DRIVE_V2
+              cloud_init_script:
+                user_data:
+                  value: "{{ ('#cloud-config\n' ~ (cloud_config | to_json)) | b64encode }}"
+      register: vm
+      no_log: true           # the cloud-init part holds the password
+      failed_when: false
+
+    - name: Stop if Prism Central refused
+      ansible.builtin.assert:
+        quiet: true
+        that: vm.ext_id is defined
+        fail_msg: "Not created. {{ vm.msg | default('') }} {{ vm.error | default('') }}"
+
+    - name: Turn it on
+      nutanix.ncp.ntnx_vms_power_actions_v2:
+        ext_id: "{{ vm.ext_id }}"
+        state: power_on
+
+    - name: Wait for its address
+      nutanix.ncp.ntnx_vms_info_v2:
+        ext_id: "{{ vm.ext_id }}"
+      register: seen
+      until: seen.response.nics | to_json | regex_findall(ip_re) | length > 0
+      retries: 40
+      delay: 15
+      vars:
+        ip_re: '"value": "((?!169[.]254)[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+)"'
+      no_log: true
+
+    - name: Keep the address
+      ansible.builtin.set_fact:
+        address: "{{ seen.response.nics | to_json | regex_findall('\"value\": \"((?!169[.]254)[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+)\"') | first }}"
+
+    - name: Wait until SSH answers
+      ansible.builtin.wait_for:
+        host: "{{ address }}"
+        port: 22
+        timeout: "{{ ssh_timeout | default(600) | int }}"
+
+    - name: Say where it is
+      ansible.builtin.debug:
+        msg: "{{ vm_name }} is ready: ssh sysadmin@{{ address }}"
