@@ -1,0 +1,50 @@
+---
+# Deletes one VM through Prism Central. Only a VM made by nutanix-vm-create.yml:
+# its description must still be "Created by AWX".
+- name: Delete a VM made by AWX
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    # Asked by the survey: vm_name, vm_confirm (the same name again)
+
+  tasks:
+    - name: Check the answers
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - vm_name is match('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+          - vm_name == vm_confirm
+        fail_msg: "The two names are not the same, or not valid. Nothing was deleted."
+
+    - name: Find the VM
+      nutanix.ncp.ntnx_vms_info_v2:
+        filter: "name eq '{{ vm_name }}'"
+      register: found
+
+    - name: Stop if it is not one VM made by AWX
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - (found.response or []) | length == 1
+          - found.response[0].name == vm_name
+          - (found.response[0].description or '') == 'Created by AWX'
+        fail_msg: >-
+          Found {{ (found.response or []) | length }} VM named {{ vm_name }}.
+          One is needed, with the description "Created by AWX". Nothing was deleted.
+
+    - name: Turn it off
+      nutanix.ncp.ntnx_vms_power_actions_v2:
+        ext_id: "{{ found.response[0].ext_id }}"
+        state: power_off
+      when: found.response[0].power_state != 'OFF'
+
+    - name: Delete it
+      nutanix.ncp.ntnx_vms_v2:
+        ext_id: "{{ found.response[0].ext_id }}"
+        state: absent
+
+    - name: Say it is gone
+      ansible.builtin.debug:
+        msg: "{{ vm_name }} is deleted."
